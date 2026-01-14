@@ -1,0 +1,249 @@
+# WebGoat Azure DevOps Pipeline with Veracode Integration
+# Uses Veracode@3 task for combined SAST and SCA analysis
+
+trigger: none
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  JAVA_VERSION: '23'
+  MAVEN_CACHE_FOLDER: $(Pipeline.Workspace)/.m2/repository
+  MAVEN_OPTS: '-Dmaven.repo.local=$(MAVEN_CACHE_FOLDER)'
+  VERACODE_APP_NAME: 'WebGoat'
+  VERACODE_SCAN_NAME: 'ADO-Pipeline-$(Build.BuildNumber)'
+
+stages:
+  - stage: 'Build'
+    displayName: 'Build Application'
+    jobs:
+      - job: Build
+        displayName: 'Build WebGoat'
+        steps:
+          # 1. Checkout code
+          - checkout: self
+            fetchDepth: 0
+            displayName: 'Checkout code with full history'
+
+          # 2. Install Java 23
+          - script: |
+              cd $(Agent.TempDirectory)
+              wget -q https://github.com/adoptium/temurin23-binaries/releases/download/jdk-23%2B37/OpenJDK23U-jdk_x64_linux_hotspot_23_37.tar.gz
+              tar -xzf OpenJDK23U-jdk_x64_linux_hotspot_23_37.tar.gz
+              export JAVA_HOME=$(Agent.TempDirectory)/jdk-23+37
+              echo "##vso[task.setvariable variable=JAVA_HOME]$(Agent.TempDirectory)/jdk-23+37"
+              echo "##vso[task.prependpath]$(Agent.TempDirectory)/jdk-23+37/bin"
+              cd $(System.DefaultWorkingDirectory)
+              java -version
+            displayName: 'Install Java 23 (Eclipse Temurin)'
+
+          # 3. Cache Maven dependencies
+          - task: Cache@2
+            displayName: 'Cache Maven dependencies'
+            inputs:
+              key: 'maven | "$(Agent.OS)" | **/pom.xml'
+              restoreKeys: |
+                maven | "$(Agent.OS)"
+                maven
+              path: $(MAVEN_CACHE_FOLDER)
+
+          # 4. Build with Maven
+          - task: Maven@4
+            displayName: 'Maven Build'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'clean package'
+              options: '-B -DskipTests $(MAVEN_OPTS)'
+              publishJUnitResults: false
+              codeCoverageToolOption: 'None'
+              javaHomeOption: 'Path'
+              jdkDirectory: '$(JAVA_HOME)'
+              mavenVersionOption: 'Default'
+
+          # 5. Run tests
+          - task: Maven@4
+            displayName: 'Run Tests'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'test'
+              options: '-B $(MAVEN_OPTS)'
+              publishJUnitResults: true
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              testRunTitle: 'WebGoat Unit Tests'
+              codeCoverageToolOption: 'None'
+              javaHomeOption: 'Path'
+              jdkDirectory: '$(JAVA_HOME)'
+              mavenVersionOption: 'Default'
+
+          # 6. Package artifacts for Veracode scanning
+          - task: Bash@3
+            displayName: 'Package files for Veracode scan'
+            inputs:
+              targetType: 'inline'
+              script: |
+                # Create directory for Veracode upload
+                veracodeDir="$(Build.ArtifactStagingDirectory)/veracode-upload"
+                mkdir -p "$veracodeDir"
+                
+                echo "Packaging application files for Veracode scan (SAST + SCA)..."
+                
+                # Copy JAR files
+                echo "=== Copying JAR files ==="
+                find $(System.DefaultWorkingDirectory)/target -name "*.jar" -type f | while read jarfile; do
+                  cp "$jarfile" "$veracodeDir/"
+                  echo "  Added: $(basename $jarfile)"
+                done
+                
+                # Copy pom.xml for dependency analysis (SCA)
+                echo -e "\n=== Copying pom.xml for SCA ==="
+                cp $(System.DefaultWorkingDirectory)/pom.xml "$veracodeDir/"
+                echo "  Added: pom.xml"
+                
+                # Copy configuration files
+                echo -e "\n=== Copying configuration files ==="
+                # Copy properties files
+                find $(System.DefaultWorkingDirectory)/src -name "*.properties" -o -name "*.xml" -o -name "*.yml" -o -name "*.yaml" | while read configfile; do
+                  # Create relative path structure
+                  rel_path=${configfile#$(System.DefaultWorkingDirectory)/}
+                  mkdir -p "$veracodeDir/$(dirname $rel_path)"
+                  cp "$configfile" "$veracodeDir/$rel_path"
+                  echo "  Added: $rel_path"
+                done
+                
+                # List contents for verification
+                echo -e "\n=== Package contents ==="
+                cd "$veracodeDir"
+                find . -type f | sort | while read file; do
+                  echo "  $file"
+                done
+                
+                # Create ZIP for upload
+                echo -e "\n=== Creating ZIP package ==="
+                zip -r ../veracode-upload.zip .
+                
+                # Display package info
+                echo -e "\nPackage created: $(Build.ArtifactStagingDirectory)/veracode-upload.zip"
+                echo "Package size: $(du -h ../veracode-upload.zip | cut -f1)"
+                
+                # Verify package contents
+                echo -e "\n=== ZIP contents ==="
+                unzip -l ../veracode-upload.zip | tail -n +4 | head -n -2
+
+          # 7. Veracode Upload and Scan
+          - task: Veracode@3
+            displayName: 'Veracode Policy Scan (SAST + SCA)'
+            inputs:
+              ConnectionDetailsSelection: 'Service Connection'
+              AnalysisService: 'Veracode_Platform_INT-FSI-Security'
+              veracodeAppProfile: '$(VERACODE_APP_NAME)'
+              version: '$(VERACODE_SCAN_NAME)'
+              filepath: '$(Build.ArtifactStagingDirectory)/veracode-upload.zip'
+              sandboxName: ''  # Empty for policy scan
+              createSandBox: false
+              createProfile: false
+              failBuildIfUploadAndScanBuildFailure: false
+              importResults: true
+              failBuildOnPolicyFail: false
+              maximumWaitTime: '360'  # 6 hours max wait
+              
+          # 8. Display scan summary
+          - task: Bash@3
+            displayName: 'Veracode Scan Summary'
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "======================================"
+                echo "Veracode Scan Summary"
+                echo "======================================"
+                echo "Application: $(VERACODE_APP_NAME)"
+                echo "Version: $(VERACODE_SCAN_NAME)"
+                echo "Build: $(Build.BuildNumber)"
+                echo ""
+                echo "✓ Policy scan submitted (includes SAST + SCA)"
+                echo "✓ Results will be imported into Azure DevOps"
+                echo ""
+                echo "View detailed results:"
+                echo "1. In the Veracode Platform"
+                echo "2. In the 'Scans' tab of this build (once imported)"
+                echo ""
+                echo "Note: If the scan shows as 'failed', this typically"
+                echo "means security issues were found, not that the scan"
+                echo "itself failed to execute."
+                echo "======================================"
+            condition: always()
+            continueOnError: true
+
+          # 9. Publish scan package as artifact (for troubleshooting)
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Veracode Package'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)/veracode-upload.zip'
+              ArtifactName: 'veracode-package'
+              publishLocation: 'Container'
+            condition: succeededOrFailed()
+
+  - stage: 'PostScan'
+    displayName: 'Post-Scan Analysis'
+    dependsOn: Build
+    condition: always()
+    jobs:
+      - job: AnalyzeResults
+        displayName: 'Analyze Scan Results'
+        steps:
+          # 1. Check for imported results
+          - task: Bash@3
+            displayName: 'Check Scan Results'
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "======================================"
+                echo "Post-Scan Analysis"
+                echo "======================================"
+                echo ""
+                echo "The Veracode scan has been submitted."
+                echo ""
+                echo "Results Processing:"
+                echo "- SAST findings will appear in the 'Scans' tab"
+                echo "- SCA vulnerabilities are included in the same scan"
+                echo "- Work items can be created from the findings"
+                echo ""
+                echo "Next Steps:"
+                echo "1. Review findings in the Veracode Platform"
+                echo "2. Create work items for critical issues"
+                echo "3. Plan remediation based on severity"
+                echo ""
+                echo "Quality Gates:"
+                echo "This pipeline is configured to continue regardless"
+                echo "of findings to ensure visibility. Implement custom"
+                echo "quality gates based on your security policies."
+                echo "======================================"
+                
+          # 2. Optional: Add custom quality gates
+          # You can add PowerShell scripts here to query Veracode API
+          # and implement custom pass/fail logic based on findings
+
+# Pipeline Configuration Notes:
+# 1. Prerequisites:
+#    - Veracode Azure DevOps Extension installed from marketplace
+#    - Service connection "Veracode_Platform_INT-Enterprise Portfolio" configured
+#    - Application "WebGoat" created in Veracode platform
+# 
+# 2. What this pipeline does:
+#    - Builds the WebGoat Java application
+#    - Packages JAR files, pom.xml, and configuration files
+#    - Uploads to Veracode for Policy Scan (SAST + SCA combined)
+#    - Imports results back to Azure DevOps
+#
+# 3. Key Features:
+#    - Single upload for both SAST and SCA analysis
+#    - No sandbox (production policy scan)
+#    - Results imported to Azure DevOps
+#    - Continues pipeline regardless of findings
+#
+# 4. Customization Options:
+#    - Add 'optionalParameters' to Veracode@3 task for advanced options
+#    - Implement custom quality gates in PostScan stage
+#    - Add notifications (email, Teams, Slack) for scan completion
+#    - Create work items automatically for high-severity findings
